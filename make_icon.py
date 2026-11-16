@@ -21,9 +21,9 @@ def centered(d, box, text, f, fill):
 S = 256
 img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
 d = ImageDraw.Draw(img)
-d.rounded_rectangle((8, 8, S - 8, S - 8), radius=44, fill=(220, 53, 47, 255))        # red tile
-d.rounded_rectangle((8, 136, S - 8, S - 8), radius=44, fill=(47, 111, 237, 255))     # blue lower half
-d.rectangle((8, 136, S - 8, 176), fill=(47, 111, 237, 255))
+d.rounded_rectangle((8, 8, S - 8, S - 8), radius=44, fill=(225, 165, 44, 255))       # golden yellow tile
+d.rounded_rectangle((8, 136, S - 8, S - 8), radius=44, fill=(193, 103, 28, 255))     # burnt orange lower half
+d.rectangle((8, 136, S - 8, 176), fill=(193, 103, 28, 255))
 d.rectangle((8, 128, S - 8, 138), fill=(255, 255, 255, 255))                         # divider
 centered(d, (8, 8, S - 8, 128), "PDF", font(84), "white")
 centered(d, (8, 138, S - 8, S - 8), "JPG", font(84), "white")
