@@ -38,6 +38,10 @@ jobs:
       - name: Install packages
         run: pip install -r requirements.txt pyinstaller pillow
 
+      - name: Check that the app window opens
+        shell: pwsh
+        run: python -c "import pdf_to_jpg as p; from tkinterdnd2 import TkinterDnD; r = TkinterDnD.Tk(); a = p.App(r); r.update(); a.on_close(); print('UI ok')"
+
       - name: Draw the app icon
         run: python make_icon.py
 
