@@ -1,0 +1,61 @@
+name: Build installer
+
+# Runs every time you publish a Release on GitHub.
+# It builds the app + installer and attaches the installer to that release.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+      REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Read version from the release tag
+        shell: pwsh
+        run: |
+          $v = $env:TAG.TrimStart("v", "V")
+          if ($v -notmatch '^\d+(\.\d+)*$') {
+            Write-Error "Release tag must look like v1.0.0 (got '$env:TAG')"
+            exit 1
+          }
+          "APP_VERSION=$v" >> $env:GITHUB_ENV
+          # Tells the app its own version and where to look for updates
+          "VERSION = `"$v`"`nGITHUB_REPO = `"$env:REPO`"" | Set-Content -Encoding utf8 build_info.py
+
+      - name: Install packages
+        run: pip install -r requirements.txt pyinstaller pillow
+
+      - name: Draw the app icon
+        run: python make_icon.py
+
+      - name: Build the app
+        run: >
+          pyinstaller --noconfirm --windowed
+          --icon app.ico
+          --name "PDF to JPG Converter"
+          --collect-all tkinterdnd2
+          pdf_to_jpg.py
+
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$env:APP_VERSION" installer.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Attach installer to the release
+        shell: pwsh
+        run: gh release upload $env:TAG "Output\PDF-to-JPG-Setup-$env:APP_VERSION.exe" --clobber
