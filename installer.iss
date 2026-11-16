@@ -25,6 +25,8 @@ SolidCompression=yes
 WizardStyle=modern
 SetupIconFile=app.ico
 CloseApplications=yes
+; Tells Windows to refresh its icon cache so a changed app icon shows up right away
+ChangesAssociations=yes
 UninstallDisplayIcon={app}\{#AppExe}
 
 [Tasks]

@@ -1,6 +1,7 @@
 # PDF to JPG Converter
 
-Drag and drop PDF files and every page is saved as its own JPG.
+Drag and drop PDF files and every page is saved as its own image (JPG, PNG, WebP or TIFF).
+You can pick which pages to convert, choose the file name pattern, and your settings are remembered.
 Comes with a Windows installer and automatic updates through GitHub Releases.
 
 ## One-time setup

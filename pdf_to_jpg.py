@@ -7,6 +7,7 @@ Output: a folder next to each PDF named "<pdf name>_JPG" containing
 """
 
 import os
+import re
 import sys
 import json
 import tempfile
@@ -17,6 +18,7 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
 import pymupdf
+from PIL import Image
 
 try:
     from tkinterdnd2 import TkinterDnD, DND_FILES
@@ -79,14 +81,57 @@ def download_file(url, dest, progress=None):
 
 
 # ----------------------------------------------------------------------
-# Core conversion (no UI) – usable on its own
+# Core conversion (no UI) - usable on its own
 # ----------------------------------------------------------------------
-def convert_pdf(pdf_path, out_root=None, dpi=200, quality=90, progress=None):
-    """Convert every page of pdf_path to JPG. Returns (output_folder, page_count)."""
+FORMATS = {"JPG": "jpg", "PNG": "png", "WebP": "webp", "TIFF": "tif"}
+DEFAULT_PATTERN = "{name}_page_{num}"
+
+
+def parse_pages(spec, total):
+    """'1-5, 8, 12-' -> [1, 2, 3, 4, 5, 8, 12, ...]. Empty or 'all' -> every page."""
+    spec = (spec or "").strip().lower()
+    if spec in ("", "all"):
+        return list(range(1, total + 1))
+    pages = set()
+    for part in spec.replace(";", ",").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        m = re.fullmatch(r"(\d*)\s*-\s*(\d*)", part)
+        if m:
+            a = int(m.group(1)) if m.group(1) else 1
+            b = int(m.group(2)) if m.group(2) else total
+            if a > b:
+                a, b = b, a
+            pages.update(range(max(a, 1), min(b, total) + 1))
+        elif part.isdigit():
+            pages.add(int(part))
+        else:
+            raise ValueError(f'Cannot understand pages "{part}". Use something like 1-5, 8, 12')
+    pages = sorted(p for p in pages if 1 <= p <= total)
+    if not pages:
+        raise ValueError(f"None of the selected pages exist (the PDF has {total} page(s)).")
+    return pages
+
+
+def build_name(pattern, base, page, digits):
+    """File name (without extension) for one page."""
+    pattern = (pattern or "").strip() or DEFAULT_PATTERN
+    if "{num}" not in pattern and "{n}" not in pattern:
+        pattern += "_{num}"          # keeps every file name unique
+    name = (pattern.replace("{name}", base)
+                   .replace("{num}", f"{page:0{digits}d}")
+                   .replace("{n}", str(page)))
+    return re.sub(r'[\\/:*?"<>|]', "_", name)
+
+
+def convert_pdf(pdf_path, out_root=None, dpi=200, quality=90, progress=None,
+                fmt="JPG", pages="", pattern=DEFAULT_PATTERN):
+    """Convert pages of pdf_path to images. Returns (output_folder, image_count)."""
+    ext = FORMATS[fmt]
     base = os.path.splitext(os.path.basename(pdf_path))[0]
     parent = out_root or os.path.dirname(os.path.abspath(pdf_path))
-    out_dir = os.path.join(parent, f"{base}_JPG")
-    os.makedirs(out_dir, exist_ok=True)
+    out_dir = os.path.join(parent, f"{base}_{fmt.upper()}")
 
     zoom = dpi / 72.0
     matrix = pymupdf.Matrix(zoom, zoom)
@@ -94,15 +139,50 @@ def convert_pdf(pdf_path, out_root=None, dpi=200, quality=90, progress=None):
     with pymupdf.open(pdf_path) as doc:
         if doc.needs_pass:
             raise ValueError("This PDF is password-protected.")
-        total = doc.page_count
-        digits = max(3, len(str(total)))
-        for i, page in enumerate(doc, start=1):
-            pix = page.get_pixmap(matrix=matrix, alpha=False)
-            out_file = os.path.join(out_dir, f"{base}_page_{i:0{digits}d}.jpg")
-            pix.save(out_file, jpg_quality=quality)
+        selected = parse_pages(pages, doc.page_count)
+        digits = max(3, len(str(doc.page_count)))
+        os.makedirs(out_dir, exist_ok=True)
+        for i, number in enumerate(selected, start=1):
+            pix = doc[number - 1].get_pixmap(matrix=matrix, alpha=False)
+            img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+            out_file = os.path.join(out_dir, build_name(pattern, base, number, digits) + "." + ext)
+            if fmt == "JPG":
+                img.save(out_file, "JPEG", quality=quality, dpi=(dpi, dpi))
+            elif fmt == "WebP":
+                img.save(out_file, "WEBP", quality=quality)
+            elif fmt == "TIFF":
+                img.save(out_file, "TIFF", compression="tiff_lzw", dpi=(dpi, dpi))
+            else:
+                img.save(out_file, "PNG", dpi=(dpi, dpi))
             if progress:
-                progress(i, total)
-    return out_dir, total
+                progress(i, len(selected))
+    return out_dir, len(selected)
+
+
+# ----------------------------------------------------------------------
+# Remembered settings
+# ----------------------------------------------------------------------
+def settings_path():
+    root = os.environ.get("APPDATA") or os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(root, "PDF to JPG Converter", "settings.json")
+
+
+def load_settings():
+    try:
+        with open(settings_path(), encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_settings(data):
+    try:
+        os.makedirs(os.path.dirname(settings_path()), exist_ok=True)
+        with open(settings_path(), "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+    except Exception:
+        pass
 
 
 def open_folder(path):
@@ -128,13 +208,24 @@ class App:
         self.root = root
         self.busy = False
         self.last_output = None
-        self.custom_out = tk.StringVar(value="")
-        self.dpi = tk.StringVar(value="200")
-        self.quality = tk.IntVar(value=90)
+        s = load_settings()
+        out = s.get("output_folder", "")
+        self.custom_out = tk.StringVar(value=out if out and os.path.isdir(out) else "")
+        self.dpi = tk.StringVar(value=str(s.get("dpi", "200")))
+        try:
+            q = min(100, max(50, int(s.get("quality", 90))))
+        except (TypeError, ValueError):
+            q = 90
+        self.quality = tk.IntVar(value=q)
+        fmt = s.get("format", "JPG")
+        self.fmt = tk.StringVar(value=fmt if fmt in FORMATS else "JPG")
+        self.pattern = tk.StringVar(value=str(s.get("pattern") or DEFAULT_PATTERN))
+        self.pages = tk.StringVar(value="")
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
 
         root.title("PDF to JPG Converter")
-        root.geometry("560x520")
-        root.minsize(480, 480)
+        root.geometry("600x680")
+        root.minsize(560, 660)
         root.configure(bg=BG)
 
         style = ttk.Style()
@@ -152,7 +243,7 @@ class App:
 
         ttk.Label(main, text="PDF to JPG Converter",
                   font=("Segoe UI", 16, "bold")).pack(anchor="w")
-        ttk.Label(main, text="Every page of your PDF becomes its own JPG image.",
+        ttk.Label(main, text="Every page of your PDF becomes its own image.",
                   foreground="#555").pack(anchor="w", pady=(0, 12))
 
         # Drop zone
@@ -174,27 +265,48 @@ class App:
         # Settings
         opts = ttk.LabelFrame(main, text="Settings", padding=10)
         opts.pack(fill="x", pady=(0, 12))
+        hint = {"foreground": "#777"}
 
-        ttk.Label(opts, text="Resolution (DPI):").grid(row=0, column=0, sticky="w")
-        dpi_box = ttk.Combobox(opts, textvariable=self.dpi, width=8,
-                               values=["72", "150", "200", "300", "600"])
-        dpi_box.grid(row=0, column=1, sticky="w", padx=(6, 20))
-        ttk.Label(opts, text="150 = screen, 300 = print",
-                  foreground="#777").grid(row=0, column=2, sticky="w")
+        ttk.Label(opts, text="Format:").grid(row=0, column=0, sticky="w")
+        ttk.Combobox(opts, textvariable=self.fmt, width=8, state="readonly",
+                     values=list(FORMATS)).grid(row=0, column=1, sticky="w", padx=(6, 20))
+        ttk.Label(opts, text="PNG = sharpest, WebP = smallest", **hint).grid(
+            row=0, column=2, sticky="w")
 
-        ttk.Label(opts, text="JPG quality:").grid(row=1, column=0, sticky="w", pady=(8, 0))
-        q = ttk.Scale(opts, from_=50, to=100, variable=self.quality,
-                      command=lambda v: self.q_lbl.config(text=f"{int(float(v))}%"))
-        q.grid(row=1, column=1, sticky="we", padx=(6, 6), pady=(8, 0))
-        self.q_lbl = ttk.Label(opts, text="90%")
-        self.q_lbl.grid(row=1, column=2, sticky="w", pady=(8, 0))
+        ttk.Label(opts, text="Pages:").grid(row=1, column=0, sticky="w", pady=(8, 0))
+        ttk.Entry(opts, textvariable=self.pages, width=18).grid(
+            row=1, column=1, sticky="we", padx=(6, 20), pady=(8, 0))
+        ttk.Label(opts, text="Empty = all pages.  Example: 1-5, 8, 12", **hint).grid(
+            row=1, column=2, sticky="w", pady=(8, 0))
 
-        ttk.Label(opts, text="Save to:").grid(row=2, column=0, sticky="w", pady=(8, 0))
-        self.out_lbl = ttk.Label(opts, text="Same folder as the PDF", foreground="#555")
-        self.out_lbl.grid(row=2, column=1, columnspan=2, sticky="w", padx=(6, 0), pady=(8, 0))
+        ttk.Label(opts, text="File name:").grid(row=2, column=0, sticky="w", pady=(8, 0))
+        ttk.Entry(opts, textvariable=self.pattern, width=18).grid(
+            row=2, column=1, sticky="we", padx=(6, 20), pady=(8, 0))
+        ttk.Label(opts, text="{name} = PDF name, {num} = 001, {n} = 1", **hint).grid(
+            row=2, column=2, sticky="w", pady=(8, 0))
+
+        ttk.Label(opts, text="Resolution (DPI):").grid(row=3, column=0, sticky="w", pady=(8, 0))
+        ttk.Combobox(opts, textvariable=self.dpi, width=8,
+                     values=["72", "150", "200", "300", "600"]).grid(
+            row=3, column=1, sticky="w", padx=(6, 20), pady=(8, 0))
+        ttk.Label(opts, text="150 = screen, 300 = print", **hint).grid(
+            row=3, column=2, sticky="w", pady=(8, 0))
+
+        ttk.Label(opts, text="Quality:").grid(row=4, column=0, sticky="w", pady=(8, 0))
+        ttk.Scale(opts, from_=50, to=100, variable=self.quality,
+                  command=lambda v: self.q_lbl.config(
+                      text=f"{int(float(v))}%  (JPG and WebP only)")).grid(
+            row=4, column=1, sticky="we", padx=(6, 20), pady=(8, 0))
+        self.q_lbl = ttk.Label(opts, text=f"{self.quality.get()}%  (JPG and WebP only)")
+        self.q_lbl.grid(row=4, column=2, sticky="w", pady=(8, 0))
+
+        ttk.Label(opts, text="Save to:").grid(row=5, column=0, sticky="w", pady=(8, 0))
+        self.out_lbl = ttk.Label(opts, text=self.custom_out.get() or "Same folder as the PDF",
+                                 foreground="#555")
+        self.out_lbl.grid(row=5, column=1, columnspan=2, sticky="w", padx=(6, 0), pady=(8, 0))
         btns = ttk.Frame(opts)
-        btns.grid(row=3, column=1, columnspan=2, sticky="w", padx=(6, 0), pady=(4, 0))
-        ttk.Button(btns, text="Change…", command=self.choose_out).pack(side="left")
+        btns.grid(row=6, column=1, columnspan=2, sticky="w", padx=(6, 0), pady=(4, 0))
+        ttk.Button(btns, text="Change...", command=self.choose_out).pack(side="left")
         ttk.Button(btns, text="Reset", command=self.reset_out).pack(side="left", padx=6)
         opts.columnconfigure(1, weight=1)
 
@@ -307,6 +419,16 @@ class App:
         if self.last_output and os.path.isdir(self.last_output):
             open_folder(self.last_output)
 
+    # ---------- settings ----------
+    def current_settings(self):
+        return {"dpi": self.dpi.get(), "quality": int(self.quality.get()),
+                "format": self.fmt.get(), "pattern": self.pattern.get(),
+                "output_folder": self.custom_out.get()}
+
+    def on_close(self):
+        save_settings(self.current_settings())
+        self.root.destroy()
+
     # ---------- conversion ----------
     def start(self, files):
         try:
@@ -316,15 +438,21 @@ class App:
         except ValueError:
             messagebox.showerror("Invalid DPI", "DPI must be a number between 36 and 1200.")
             return
+        try:
+            parse_pages(self.pages.get(), 100000)      # check the text before starting
+        except ValueError as e:
+            messagebox.showerror("Invalid pages", str(e))
+            return
+        save_settings(self.current_settings())
         self.busy = True
         self.open_btn.config(state="disabled")
-        self.drop.config(text="Converting… please wait", cursor="watch")
-        threading.Thread(target=self.worker,
-                         args=(files, dpi, int(self.quality.get()),
-                               self.custom_out.get() or None),
-                         daemon=True).start()
+        self.drop.config(text="Converting... please wait", cursor="watch")
+        job = dict(dpi=dpi, quality=int(self.quality.get()), fmt=self.fmt.get(),
+                   pages=self.pages.get(), pattern=self.pattern.get(),
+                   out_root=self.custom_out.get() or None)
+        threading.Thread(target=self.worker, args=(files, job), daemon=True).start()
 
-    def worker(self, files, dpi, quality, out_root):
+    def worker(self, files, job):
         done, errors, pages = 0, [], 0
         for idx, f in enumerate(files, start=1):
             name = os.path.basename(f)
@@ -332,7 +460,7 @@ class App:
             def prog(i, total, name=name, idx=idx):
                 self.root.after(0, self.update_progress, name, idx, len(files), i, total)
             try:
-                out_dir, n = convert_pdf(f, out_root, dpi, quality, prog)
+                out_dir, n = convert_pdf(f, progress=prog, **job)
                 self.last_output = out_dir
                 pages += n
                 done += 1
@@ -352,7 +480,7 @@ class App:
                   if DND_AVAILABLE else "Click here to choose PDF files"),
             cursor="hand2", bg=DROP_BG)
         if done:
-            self.status.config(text=f"Done! {pages} JPG file(s) created from {done} PDF(s).")
+            self.status.config(text=f"Done! {pages} image(s) created from {done} PDF(s).")
             self.open_btn.config(state="normal")
         else:
             self.status.config(text="Nothing was converted.")
@@ -360,7 +488,7 @@ class App:
             messagebox.showerror("Some files failed", "\n".join(errors))
         elif done:
             if messagebox.askyesno("Finished",
-                                   f"{pages} JPG file(s) created.\n\nOpen the output folder?"):
+                                   f"{pages} image(s) created.\n\nOpen the output folder?"):
                 self.open_last()
 
 
