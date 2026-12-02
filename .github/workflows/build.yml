@@ -38,9 +38,14 @@ jobs:
       - name: Install packages
         run: pip install -r requirements.txt pyinstaller pillow
 
-      - name: Check that the app window opens
+      - name: Get OCR language data (for scanned pages)
         shell: pwsh
-        run: python -c "import pdf_to_jpg as p; from tkinterdnd2 import TkinterDnD; r = TkinterDnD.Tk(); a = p.App(r); r.update(); a.on_close(); print('UI ok')"
+        run: |
+          New-Item -ItemType Directory -Force tessdata | Out-Null
+          Invoke-WebRequest https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/eng.traineddata -OutFile tessdata\eng.traineddata
+
+      - name: Check the window opens and OCR works
+        run: python ci_selftest.py
 
       - name: Draw the app icon
         run: python make_icon.py
@@ -49,6 +54,7 @@ jobs:
         run: >
           pyinstaller --noconfirm --windowed
           --icon app.ico
+          --add-data "tessdata;tessdata"
           --name "PDF to JPG Converter"
           --collect-all tkinterdnd2
           pdf_to_jpg.py
