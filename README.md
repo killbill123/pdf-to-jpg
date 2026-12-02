@@ -2,6 +2,7 @@
 
 Drag and drop PDF files and every page is saved as its own image (JPG, PNG, WebP or TIFF).
 You can pick which pages to convert, choose the file name pattern, and your settings are remembered.
+Optionally, each image is named after the item code printed on its page (scanned pages are read with offline OCR).
 Comes with a Windows installer and automatic updates through GitHub Releases.
 
 ## One-time setup

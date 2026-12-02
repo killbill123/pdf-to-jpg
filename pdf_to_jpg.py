@@ -85,6 +85,58 @@ def download_file(url, dest, progress=None):
 # ----------------------------------------------------------------------
 FORMATS = {"JPG": "jpg", "PNG": "png", "WebP": "webp", "TIFF": "tif"}
 DEFAULT_PATTERN = "{name}_page_{num}"
+DEFAULT_CODE_PATTERN = "[A-Z]{2,6}-[0-9]{3,8}[A-Z]{0,2}"
+MAX_NAME = 150          # keeps joined item codes inside Windows' path limit
+
+
+def resource_dir():
+    """Folder holding bundled files (the OCR language data) - also inside the .exe."""
+    return getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+
+
+def tessdata_dir():
+    path = os.path.join(resource_dir(), "tessdata")
+    return path if os.path.isfile(os.path.join(path, "eng.traineddata")) else None
+
+
+def compile_code_pattern(pattern):
+    """The user's item code pattern, matched as a whole word, case-insensitive."""
+    pattern = (pattern or "").strip() or DEFAULT_CODE_PATTERN
+    try:
+        return re.compile(r"(?<![A-Za-z0-9])(?:" + pattern + r")(?![A-Za-z0-9])", re.IGNORECASE)
+    except re.error as e:
+        raise ValueError(f"The item code pattern is not valid: {e}")
+
+
+def codes_in_text(text, rx):
+    """Item codes in reading order, each once, upper case."""
+    text = re.sub(r"[ \t]*[-\u2010-\u2015][ \t]*", "-", text or "")   # 'KEY - 123' -> 'KEY-123'
+    found = []
+    for m in rx.finditer(text):
+        code = re.sub(r"\s+", "", m.group(0)).upper()
+        if code not in found:
+            found.append(code)
+    return found
+
+
+def page_codes(page, rx, use_ocr=True):
+    """Codes from the page text; if none, from OCR of the page image (scanned pages)."""
+    codes = codes_in_text(page.get_text(sort=True), rx)
+    if codes or not use_ocr:
+        return codes, False
+    tess = tessdata_dir()
+    if not tess:
+        return [], False
+    try:
+        tp = page.get_textpage_ocr(dpi=300, full=True, tessdata=tess)
+        return codes_in_text(page.get_text(textpage=tp, sort=True), rx), True
+    except Exception:
+        return [], False
+
+
+def code_name(codes):
+    name = re.sub(r'[\\/:*?"<>|]', "_", "_".join(codes))
+    return name[:MAX_NAME].rstrip("_ .")
 
 
 def parse_pages(spec, total):
@@ -126,12 +178,19 @@ def build_name(pattern, base, page, digits):
 
 
 def convert_pdf(pdf_path, out_root=None, dpi=200, quality=90, progress=None,
-                fmt="JPG", pages="", pattern=DEFAULT_PATTERN):
-    """Convert pages of pdf_path to images. Returns (output_folder, image_count)."""
+                fmt="JPG", pages="", pattern=DEFAULT_PATTERN,
+                by_code=False, code_pattern=DEFAULT_CODE_PATTERN):
+    """Convert pages of pdf_path to images. Returns (output_folder, image_count, report).
+
+    by_code=True names each image after the item code(s) found on its page;
+    pages with no code keep the normal file name pattern."""
     ext = FORMATS[fmt]
     base = os.path.splitext(os.path.basename(pdf_path))[0]
     parent = out_root or os.path.dirname(os.path.abspath(pdf_path))
     out_dir = os.path.join(parent, f"{base}_{fmt.upper()}")
+    rx = compile_code_pattern(code_pattern) if by_code else None
+    report = {"coded": 0, "ocr": 0, "no_code": []}
+    used = set()
 
     zoom = dpi / 72.0
     matrix = pymupdf.Matrix(zoom, zoom)
@@ -145,7 +204,20 @@ def convert_pdf(pdf_path, out_root=None, dpi=200, quality=90, progress=None,
         for i, number in enumerate(selected, start=1):
             pix = doc[number - 1].get_pixmap(matrix=matrix, alpha=False)
             img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-            out_file = os.path.join(out_dir, build_name(pattern, base, number, digits) + "." + ext)
+            name = build_name(pattern, base, number, digits)
+            if rx:
+                codes, by_ocr = page_codes(doc[number - 1], rx)
+                if codes:
+                    name = code_name(codes)
+                    report["coded"] += 1
+                    report["ocr"] += by_ocr
+                else:
+                    report["no_code"].append(number)
+            final, k = name, 2
+            while final.lower() in used:            # same code on two pages -> _2, _3 ...
+                final, k = f"{name}_{k}", k + 1
+            used.add(final.lower())
+            out_file = os.path.join(out_dir, final + "." + ext)
             if fmt == "JPG":
                 img.save(out_file, "JPEG", quality=quality, dpi=(dpi, dpi))
             elif fmt == "WebP":
@@ -156,7 +228,7 @@ def convert_pdf(pdf_path, out_root=None, dpi=200, quality=90, progress=None,
                 img.save(out_file, "PNG", dpi=(dpi, dpi))
             if progress:
                 progress(i, len(selected))
-    return out_dir, len(selected)
+    return out_dir, len(selected), report
 
 
 # ----------------------------------------------------------------------
@@ -221,11 +293,13 @@ class App:
         self.fmt = tk.StringVar(value=fmt if fmt in FORMATS else "JPG")
         self.pattern = tk.StringVar(value=str(s.get("pattern") or DEFAULT_PATTERN))
         self.pages = tk.StringVar(value="")
+        self.by_code = tk.BooleanVar(value=bool(s.get("by_code", False)))
+        self.code_pattern = tk.StringVar(value=str(s.get("code_pattern") or DEFAULT_CODE_PATTERN))
         root.protocol("WM_DELETE_WINDOW", self.on_close)
 
         root.title("PDF to JPG Converter")
-        root.geometry("600x680")
-        root.minsize(560, 660)
+        root.geometry("640x760")
+        root.minsize(600, 740)
         root.configure(bg=BG)
 
         style = ttk.Style()
@@ -285,27 +359,41 @@ class App:
         ttk.Label(opts, text="{name} = PDF name, {num} = 001, {n} = 1", **hint).grid(
             row=2, column=2, sticky="w", pady=(8, 0))
 
-        ttk.Label(opts, text="Resolution (DPI):").grid(row=3, column=0, sticky="w", pady=(8, 0))
+        ttk.Checkbutton(opts, text="Name files by the item code on each page",
+                        variable=self.by_code, command=self._toggle_code).grid(
+            row=3, column=1, columnspan=2, sticky="w", padx=(6, 0), pady=(8, 0))
+        ttk.Label(opts, text="Item code pattern:").grid(row=4, column=0, sticky="w", pady=(4, 0))
+        self.code_entry = ttk.Entry(opts, textvariable=self.code_pattern, width=18)
+        self.code_entry.grid(row=4, column=1, sticky="we", padx=(6, 20), pady=(4, 0))
+        ttk.Button(opts, text="Default", width=8,
+                   command=lambda: self.code_pattern.set(DEFAULT_CODE_PATTERN)).grid(
+            row=4, column=2, sticky="w", pady=(4, 0))
+        ttk.Label(opts, text="Default finds codes like KEY-0000123A. Several codes are joined; "
+                             "no code = normal name.", **hint).grid(
+            row=5, column=1, columnspan=2, sticky="w", padx=(6, 0))
+        self._toggle_code()
+
+        ttk.Label(opts, text="Resolution (DPI):").grid(row=6, column=0, sticky="w", pady=(8, 0))
         ttk.Combobox(opts, textvariable=self.dpi, width=8,
                      values=["72", "150", "200", "300", "600"]).grid(
-            row=3, column=1, sticky="w", padx=(6, 20), pady=(8, 0))
+            row=6, column=1, sticky="w", padx=(6, 20), pady=(8, 0))
         ttk.Label(opts, text="150 = screen, 300 = print", **hint).grid(
-            row=3, column=2, sticky="w", pady=(8, 0))
+            row=6, column=2, sticky="w", pady=(8, 0))
 
-        ttk.Label(opts, text="Quality:").grid(row=4, column=0, sticky="w", pady=(8, 0))
+        ttk.Label(opts, text="Quality:").grid(row=7, column=0, sticky="w", pady=(8, 0))
         ttk.Scale(opts, from_=50, to=100, variable=self.quality,
                   command=lambda v: self.q_lbl.config(
                       text=f"{int(float(v))}%  (JPG and WebP only)")).grid(
-            row=4, column=1, sticky="we", padx=(6, 20), pady=(8, 0))
+            row=7, column=1, sticky="we", padx=(6, 20), pady=(8, 0))
         self.q_lbl = ttk.Label(opts, text=f"{self.quality.get()}%  (JPG and WebP only)")
-        self.q_lbl.grid(row=4, column=2, sticky="w", pady=(8, 0))
+        self.q_lbl.grid(row=7, column=2, sticky="w", pady=(8, 0))
 
-        ttk.Label(opts, text="Save to:").grid(row=5, column=0, sticky="w", pady=(8, 0))
+        ttk.Label(opts, text="Save to:").grid(row=8, column=0, sticky="w", pady=(8, 0))
         self.out_lbl = ttk.Label(opts, text=self.custom_out.get() or "Same folder as the PDF",
                                  foreground="#555")
-        self.out_lbl.grid(row=5, column=1, columnspan=2, sticky="w", padx=(6, 0), pady=(8, 0))
+        self.out_lbl.grid(row=8, column=1, columnspan=2, sticky="w", padx=(6, 0), pady=(8, 0))
         btns = ttk.Frame(opts)
-        btns.grid(row=6, column=1, columnspan=2, sticky="w", padx=(6, 0), pady=(4, 0))
+        btns.grid(row=9, column=1, columnspan=2, sticky="w", padx=(6, 0), pady=(4, 0))
         ttk.Button(btns, text="Change...", command=self.choose_out).pack(side="left")
         ttk.Button(btns, text="Reset", command=self.reset_out).pack(side="left", padx=6)
         opts.columnconfigure(1, weight=1)
@@ -420,10 +508,14 @@ class App:
             open_folder(self.last_output)
 
     # ---------- settings ----------
+    def _toggle_code(self):
+        self.code_entry.config(state="normal" if self.by_code.get() else "disabled")
+
     def current_settings(self):
         return {"dpi": self.dpi.get(), "quality": int(self.quality.get()),
                 "format": self.fmt.get(), "pattern": self.pattern.get(),
-                "output_folder": self.custom_out.get()}
+                "output_folder": self.custom_out.get(),
+                "by_code": bool(self.by_code.get()), "code_pattern": self.code_pattern.get()}
 
     def on_close(self):
         save_settings(self.current_settings())
@@ -443,37 +535,53 @@ class App:
         except ValueError as e:
             messagebox.showerror("Invalid pages", str(e))
             return
+        if self.by_code.get():
+            try:
+                compile_code_pattern(self.code_pattern.get())
+            except ValueError as e:
+                messagebox.showerror("Invalid item code pattern", str(e))
+                return
         save_settings(self.current_settings())
         self.busy = True
         self.open_btn.config(state="disabled")
         self.drop.config(text="Converting... please wait", cursor="watch")
         job = dict(dpi=dpi, quality=int(self.quality.get()), fmt=self.fmt.get(),
                    pages=self.pages.get(), pattern=self.pattern.get(),
-                   out_root=self.custom_out.get() or None)
+                   out_root=self.custom_out.get() or None,
+                   by_code=bool(self.by_code.get()), code_pattern=self.code_pattern.get())
         threading.Thread(target=self.worker, args=(files, job), daemon=True).start()
 
     def worker(self, files, job):
-        done, errors, pages = 0, [], 0
+        done, errors, pages, notes = 0, [], 0, []
         for idx, f in enumerate(files, start=1):
             name = os.path.basename(f)
 
             def prog(i, total, name=name, idx=idx):
                 self.root.after(0, self.update_progress, name, idx, len(files), i, total)
             try:
-                out_dir, n = convert_pdf(f, progress=prog, **job)
+                out_dir, n, rep = convert_pdf(f, progress=prog, **job)
                 self.last_output = out_dir
                 pages += n
                 done += 1
+                if job["by_code"]:
+                    line = f"{name}: {rep['coded']} of {n} page(s) named by item code"
+                    if rep["ocr"]:
+                        line += f" ({rep['ocr']} read from scanned pages)"
+                    if rep["no_code"]:
+                        line += "; no code on page " + ", ".join(map(str, rep["no_code"][:20]))
+                        if len(rep["no_code"]) > 20:
+                            line += ", ..."
+                    notes.append(line)
             except Exception as e:
                 errors.append(f"{name}: {e}")
-        self.root.after(0, self.finish, done, pages, errors)
+        self.root.after(0, self.finish, done, pages, errors, notes)
 
     def update_progress(self, name, fidx, fcount, page, total):
         self.bar.config(maximum=total, value=page)
         prefix = f"[{fidx}/{fcount}] " if fcount > 1 else ""
         self.status.config(text=f"{prefix}{name} — page {page} of {total}")
 
-    def finish(self, done, pages, errors):
+    def finish(self, done, pages, errors, notes=()):
         self.busy = False
         self.drop.config(
             text=("Drag & drop PDF files here\n\nor click to browse"
@@ -487,8 +595,9 @@ class App:
         if errors:
             messagebox.showerror("Some files failed", "\n".join(errors))
         elif done:
+            extra = ("\n\n" + "\n".join(notes)) if notes else ""
             if messagebox.askyesno("Finished",
-                                   f"{pages} image(s) created.\n\nOpen the output folder?"):
+                                   f"{pages} image(s) created.{extra}\n\nOpen the output folder?"):
                 self.open_last()
 
 
