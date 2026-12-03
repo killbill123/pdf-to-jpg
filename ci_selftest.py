@@ -11,11 +11,13 @@ print("UI ok")
 
 assert p.tessdata_dir(), "tessdata/eng.traineddata is missing"
 src = pymupdf.open()
-src.new_page().insert_text((72, 120), "Item code KEY-0000123A", fontsize=28)
+pg = src.new_page()
+pg.insert_text((72, 120), "Itemcode: KEY-0000123A", fontsize=28)
+pg.insert_text((72, 200), "COM-025984  TAG-000031", fontsize=28)
 png = src[0].get_pixmap(dpi=200).tobytes("png")
 scan = pymupdf.open()
 page = scan.new_page()
 page.insert_image(page.rect, stream=png)          # an image-only page, like a scan
-codes, used_ocr = p.page_codes(scan[0], p.compile_code_pattern(""))
-assert used_ocr and codes == ["KEY-0000123A"], (codes, used_ocr)
-print("OCR ok:", codes)
+code, used_ocr = p.page_code(scan[0], p.compile_code_pattern(""))
+assert used_ocr and code == "KEY-0000123A", (code, used_ocr)
+print("OCR ok:", code)

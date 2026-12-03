@@ -86,6 +86,7 @@ def download_file(url, dest, progress=None):
 FORMATS = {"JPG": "jpg", "PNG": "png", "WebP": "webp", "TIFF": "tif"}
 DEFAULT_PATTERN = "{name}_page_{num}"
 DEFAULT_CODE_PATTERN = "[A-Z]{2,6}-[0-9]{3,8}[A-Z]{0,2}"
+DEFAULT_CODE_LABEL = "Itemcode"
 MAX_NAME = 150          # keeps joined item codes inside Windows' path limit
 
 
@@ -119,23 +120,57 @@ def codes_in_text(text, rx):
     return found
 
 
-def page_codes(page, rx, use_ocr=True):
-    """Codes from the page text; if none, from OCR of the page image (scanned pages)."""
-    codes = codes_in_text(page.get_text(sort=True), rx)
-    if codes or not use_ocr:
-        return codes, False
+def _norm(s):
+    return re.sub(r"[\s:#.]", "", s or "").lower()
+
+
+def code_after_label(words, rx, label):
+    """The item code written right after the label on the same line, e.g. 'Itemcode: FIG-0000534A'."""
+    target = _norm(label)
+    if not target:
+        return None
+    words = sorted(words, key=lambda w: (round(w[1]), w[0]))
+    for i, w in enumerate(words):
+        cy = (w[1] + w[3]) / 2
+        same_line = [v for v in words if v[1] <= cy <= v[3]]
+        for span in (1, 2, 3):                      # 'Itemcode:' or 'Item Code:' or 'Item Code No.'
+            parts = sorted([v for v in same_line if v[0] >= w[0] - 1], key=lambda v: v[0])[:span]
+            if len(parts) < span or _norm("".join(v[4] for v in parts)) != target:
+                continue
+            after = [v for v in same_line if v[0] >= parts[-1][2] - 1 and v not in parts]
+            for v in sorted(after, key=lambda v: v[0]):
+                text = v[4].strip(" :;,.")
+                if rx.fullmatch(text) or rx.fullmatch(text.upper()):
+                    return text.upper()
+            return None
+    return None
+
+
+def page_code(page, rx, label=DEFAULT_CODE_LABEL, use_ocr=True):
+    """The page's item code: the code after the label, else the first code on the page.
+    Scanned pages (no code in the text) are read with OCR. Returns (code or None, used_ocr)."""
+    def pick(textpage=None):
+        words = page.get_text("words", textpage=textpage)
+        code = code_after_label(words, rx, label)
+        if code:
+            return code
+        found = codes_in_text(page.get_text(sort=True, textpage=textpage), rx)
+        return found[0] if found else None
+
+    code = pick()
+    if code or not use_ocr:
+        return code, False
     tess = tessdata_dir()
     if not tess:
-        return [], False
+        return None, False
     try:
-        tp = page.get_textpage_ocr(dpi=300, full=True, tessdata=tess)
-        return codes_in_text(page.get_text(textpage=tp, sort=True), rx), True
+        return pick(page.get_textpage_ocr(dpi=300, full=True, tessdata=tess)), True
     except Exception:
-        return [], False
+        return None, False
 
 
-def code_name(codes):
-    name = re.sub(r'[\\/:*?"<>|]', "_", "_".join(codes))
+def code_name(code):
+    name = re.sub(r'[\\/:*?"<>|]', "_", code)
     return name[:MAX_NAME].rstrip("_ .")
 
 
@@ -179,10 +214,10 @@ def build_name(pattern, base, page, digits):
 
 def convert_pdf(pdf_path, out_root=None, dpi=200, quality=90, progress=None,
                 fmt="JPG", pages="", pattern=DEFAULT_PATTERN,
-                by_code=False, code_pattern=DEFAULT_CODE_PATTERN):
+                by_code=False, code_pattern=DEFAULT_CODE_PATTERN, code_label=DEFAULT_CODE_LABEL):
     """Convert pages of pdf_path to images. Returns (output_folder, image_count, report).
 
-    by_code=True names each image after the item code(s) found on its page;
+    by_code=True names each image after the item code on its page;
     pages with no code keep the normal file name pattern."""
     ext = FORMATS[fmt]
     base = os.path.splitext(os.path.basename(pdf_path))[0]
@@ -206,9 +241,9 @@ def convert_pdf(pdf_path, out_root=None, dpi=200, quality=90, progress=None,
             img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
             name = build_name(pattern, base, number, digits)
             if rx:
-                codes, by_ocr = page_codes(doc[number - 1], rx)
-                if codes:
-                    name = code_name(codes)
+                code, by_ocr = page_code(doc[number - 1], rx, code_label)
+                if code:
+                    name = code_name(code)
                     report["coded"] += 1
                     report["ocr"] += by_ocr
                 else:
@@ -295,11 +330,12 @@ class App:
         self.pages = tk.StringVar(value="")
         self.by_code = tk.BooleanVar(value=bool(s.get("by_code", False)))
         self.code_pattern = tk.StringVar(value=str(s.get("code_pattern") or DEFAULT_CODE_PATTERN))
+        self.code_label = tk.StringVar(value=str(s.get("code_label") or DEFAULT_CODE_LABEL))
         root.protocol("WM_DELETE_WINDOW", self.on_close)
 
         root.title("PDF to JPG Converter")
-        root.geometry("640x760")
-        root.minsize(600, 740)
+        root.geometry("640x800")
+        root.minsize(600, 780)
         root.configure(bg=BG)
 
         style = ttk.Style()
@@ -362,38 +398,42 @@ class App:
         ttk.Checkbutton(opts, text="Name files by the item code on each page",
                         variable=self.by_code, command=self._toggle_code).grid(
             row=3, column=1, columnspan=2, sticky="w", padx=(6, 0), pady=(8, 0))
-        ttk.Label(opts, text="Item code pattern:").grid(row=4, column=0, sticky="w", pady=(4, 0))
-        self.code_entry = ttk.Entry(opts, textvariable=self.code_pattern, width=18)
-        self.code_entry.grid(row=4, column=1, sticky="we", padx=(6, 20), pady=(4, 0))
-        ttk.Button(opts, text="Default", width=8,
-                   command=lambda: self.code_pattern.set(DEFAULT_CODE_PATTERN)).grid(
+        ttk.Label(opts, text="Code after label:").grid(row=4, column=0, sticky="w", pady=(4, 0))
+        self.label_entry = ttk.Entry(opts, textvariable=self.code_label, width=18)
+        self.label_entry.grid(row=4, column=1, sticky="we", padx=(6, 20), pady=(4, 0))
+        ttk.Label(opts, text="e.g. Itemcode:  FIG-0000534A", **hint).grid(
             row=4, column=2, sticky="w", pady=(4, 0))
-        ttk.Label(opts, text="Default finds codes like KEY-0000123A. Several codes are joined; "
+        ttk.Label(opts, text="Item code pattern:").grid(row=5, column=0, sticky="w", pady=(4, 0))
+        self.code_entry = ttk.Entry(opts, textvariable=self.code_pattern, width=18)
+        self.code_entry.grid(row=5, column=1, sticky="we", padx=(6, 20), pady=(4, 0))
+        ttk.Button(opts, text="Defaults", width=9, command=self._code_defaults).grid(
+            row=5, column=2, sticky="w", pady=(4, 0))
+        ttk.Label(opts, text="One code per page. No label on the page = first code found; "
                              "no code = normal name.", **hint).grid(
-            row=5, column=1, columnspan=2, sticky="w", padx=(6, 0))
+            row=6, column=1, columnspan=2, sticky="w", padx=(6, 0))
         self._toggle_code()
 
-        ttk.Label(opts, text="Resolution (DPI):").grid(row=6, column=0, sticky="w", pady=(8, 0))
+        ttk.Label(opts, text="Resolution (DPI):").grid(row=7, column=0, sticky="w", pady=(8, 0))
         ttk.Combobox(opts, textvariable=self.dpi, width=8,
                      values=["72", "150", "200", "300", "600"]).grid(
-            row=6, column=1, sticky="w", padx=(6, 20), pady=(8, 0))
+            row=7, column=1, sticky="w", padx=(6, 20), pady=(8, 0))
         ttk.Label(opts, text="150 = screen, 300 = print", **hint).grid(
-            row=6, column=2, sticky="w", pady=(8, 0))
+            row=7, column=2, sticky="w", pady=(8, 0))
 
-        ttk.Label(opts, text="Quality:").grid(row=7, column=0, sticky="w", pady=(8, 0))
+        ttk.Label(opts, text="Quality:").grid(row=8, column=0, sticky="w", pady=(8, 0))
         ttk.Scale(opts, from_=50, to=100, variable=self.quality,
                   command=lambda v: self.q_lbl.config(
                       text=f"{int(float(v))}%  (JPG and WebP only)")).grid(
-            row=7, column=1, sticky="we", padx=(6, 20), pady=(8, 0))
+            row=8, column=1, sticky="we", padx=(6, 20), pady=(8, 0))
         self.q_lbl = ttk.Label(opts, text=f"{self.quality.get()}%  (JPG and WebP only)")
-        self.q_lbl.grid(row=7, column=2, sticky="w", pady=(8, 0))
+        self.q_lbl.grid(row=8, column=2, sticky="w", pady=(8, 0))
 
-        ttk.Label(opts, text="Save to:").grid(row=8, column=0, sticky="w", pady=(8, 0))
+        ttk.Label(opts, text="Save to:").grid(row=9, column=0, sticky="w", pady=(8, 0))
         self.out_lbl = ttk.Label(opts, text=self.custom_out.get() or "Same folder as the PDF",
                                  foreground="#555")
-        self.out_lbl.grid(row=8, column=1, columnspan=2, sticky="w", padx=(6, 0), pady=(8, 0))
+        self.out_lbl.grid(row=9, column=1, columnspan=2, sticky="w", padx=(6, 0), pady=(8, 0))
         btns = ttk.Frame(opts)
-        btns.grid(row=9, column=1, columnspan=2, sticky="w", padx=(6, 0), pady=(4, 0))
+        btns.grid(row=10, column=1, columnspan=2, sticky="w", padx=(6, 0), pady=(4, 0))
         ttk.Button(btns, text="Change...", command=self.choose_out).pack(side="left")
         ttk.Button(btns, text="Reset", command=self.reset_out).pack(side="left", padx=6)
         opts.columnconfigure(1, weight=1)
@@ -509,13 +549,20 @@ class App:
 
     # ---------- settings ----------
     def _toggle_code(self):
-        self.code_entry.config(state="normal" if self.by_code.get() else "disabled")
+        state = "normal" if self.by_code.get() else "disabled"
+        self.code_entry.config(state=state)
+        self.label_entry.config(state=state)
+
+    def _code_defaults(self):
+        self.code_pattern.set(DEFAULT_CODE_PATTERN)
+        self.code_label.set(DEFAULT_CODE_LABEL)
 
     def current_settings(self):
         return {"dpi": self.dpi.get(), "quality": int(self.quality.get()),
                 "format": self.fmt.get(), "pattern": self.pattern.get(),
                 "output_folder": self.custom_out.get(),
-                "by_code": bool(self.by_code.get()), "code_pattern": self.code_pattern.get()}
+                "by_code": bool(self.by_code.get()), "code_pattern": self.code_pattern.get(),
+                "code_label": self.code_label.get()}
 
     def on_close(self):
         save_settings(self.current_settings())
@@ -548,7 +595,8 @@ class App:
         job = dict(dpi=dpi, quality=int(self.quality.get()), fmt=self.fmt.get(),
                    pages=self.pages.get(), pattern=self.pattern.get(),
                    out_root=self.custom_out.get() or None,
-                   by_code=bool(self.by_code.get()), code_pattern=self.code_pattern.get())
+                   by_code=bool(self.by_code.get()), code_pattern=self.code_pattern.get(),
+                   code_label=self.code_label.get())
         threading.Thread(target=self.worker, args=(files, job), daemon=True).start()
 
     def worker(self, files, job):
