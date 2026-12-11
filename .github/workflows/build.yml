@@ -38,6 +38,14 @@ jobs:
       - name: Install packages
         run: pip install -r requirements.txt pyinstaller pillow
 
+      - name: Leave out library parts the app does not use (smaller installer)
+        shell: pwsh
+        run: |
+          $sp = python -c "import sysconfig; print(sysconfig.get_paths()['purelib'])"
+          Remove-Item -Recurse -Force "$sp\pymupdf\layout\resources", "$sp\pymupdf\mupdf-devel" -ErrorAction SilentlyContinue
+          Remove-Item -Force "$sp\PIL\_avif*.pyd", "$sp\PIL\AvifImagePlugin.py" -ErrorAction SilentlyContinue
+          "pymupdf: {0:N1} MB" -f ((Get-ChildItem "$sp\pymupdf" -Recurse | Measure-Object Length -Sum).Sum / 1MB)
+
       - name: Get OCR language data (for scanned pages)
         shell: pwsh
         run: |
