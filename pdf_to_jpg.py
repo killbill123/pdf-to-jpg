@@ -10,6 +10,7 @@ import os
 import re
 import sys
 import json
+import queue
 import tempfile
 import threading
 import time
@@ -361,6 +362,8 @@ class App:
         self.update_version = None
         self.update_file = None
         self.offer_after_job = False
+        self.ui_queue = queue.Queue()   # worker threads hand window updates to the main thread
+        root.after(50, self._poll_ui)
         self.last_output = None
         s = load_settings()
         out = s.get("output_folder", "")
@@ -516,6 +519,23 @@ class App:
         if GITHUB_REPO:
             root.after(1500, self.check_updates)   # silent check on startup
 
+    # ---------- thread-safe window updates ----------
+    def ui(self, fn, *args):
+        """Called from worker threads: run fn(*args) on the main (window) thread."""
+        self.ui_queue.put((fn, args))
+
+    def _poll_ui(self):
+        try:
+            while True:
+                fn, args = self.ui_queue.get_nowait()
+                fn(*args)
+        except queue.Empty:
+            pass
+        try:
+            self.root.after(50, self._poll_ui)
+        except tk.TclError:
+            pass                                    # window already closed
+
     # ---------- auto-update ----------
     def check_updates(self, manual=False):
         if self.update_state == "downloading":
@@ -530,10 +550,10 @@ class App:
         def work():
             try:
                 info = fetch_latest_release()
-                self.root.after(0, self.on_update_info, info, manual)
+                self.ui(self.on_update_info, info, manual)
             except Exception as e:
                 if manual:
-                    self.root.after(0, messagebox.showerror, "Update check failed",
+                    self.ui(messagebox.showerror, "Update check failed",
                                     f"Could not check for updates.\n\n{e}")
         threading.Thread(target=work, daemon=True).start()
 
@@ -573,7 +593,7 @@ class App:
             if now - last[0] < 0.25 and got < (total or size):
                 return                              # refresh the text 4 times a second
             last[0] = now
-            self.root.after(0, self.show_download, got, total or size, now - started)
+            self.ui(self.show_download, got, total or size, now - started)
 
         def work():
             try:
@@ -581,9 +601,9 @@ class App:
                 if size and os.path.getsize(part) != size:
                     raise IOError("The download was incomplete. Please try again.")
                 os.replace(part, self.update_file)
-                self.root.after(0, self.download_done)
+                self.ui(self.download_done)
             except Exception as e:
-                self.root.after(0, self.update_failed, e)
+                self.ui(self.update_failed, e)
         threading.Thread(target=work, daemon=True).start()
 
     def show_download(self, got, total, elapsed):
@@ -729,7 +749,7 @@ class App:
             name = os.path.basename(f)
 
             def prog(i, total, name=name, idx=idx):
-                self.root.after(0, self.update_progress, name, idx, len(files), i, total)
+                self.ui(self.update_progress, name, idx, len(files), i, total)
             try:
                 out_dir, n, rep = convert_pdf(f, progress=prog, **job)
                 self.last_output = out_dir
@@ -751,7 +771,7 @@ class App:
                     notes.append(f"{name}: " + "; ".join(parts))
             except Exception as e:
                 errors.append(f"{name}: {e}")
-        self.root.after(0, self.finish, done, pages, errors, notes)
+        self.ui(self.finish, done, pages, errors, notes)
 
     def update_progress(self, name, fidx, fcount, page, total):
         self.bar.config(maximum=total, value=page)
