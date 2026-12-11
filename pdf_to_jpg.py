@@ -169,6 +169,36 @@ def page_code(page, rx, label=DEFAULT_CODE_LABEL, use_ocr=True):
         return None, False
 
 
+def _line_key(line):
+    return re.sub(r"\d+", "#", " ".join(line.split()).lower())
+
+
+def header_lines(doc):
+    """Text lines printed on most pages (company name, 'Page # of #', run date ...)."""
+    counts = {}
+    for page in doc:
+        for key in {_line_key(l) for l in page.get_text().splitlines() if l.strip()}:
+            counts[key] = counts.get(key, 0) + 1
+    need = max(2, doc.page_count // 2)
+    return frozenset(k for k, c in counts.items() if c >= need)
+
+
+def _ink(page):
+    pix = page.get_pixmap(dpi=30, colorspace=pymupdf.csGRAY)
+    return sum(1 for b in pix.samples if b < 200) / max(1, pix.width * pix.height)
+
+
+def is_blank(page, rx=None, header=frozenset()):
+    """True for a page with nothing on it but the repeated header.
+    Never blank: a page with an item code, with text of its own, or with a picture that has content."""
+    if rx is not None and codes_in_text(page.get_text(), rx):
+        return False
+    if page.get_images():
+        return _ink(page) < 0.0005                  # a truly empty scan
+    own_text = [l for l in page.get_text().splitlines() if l.strip() and _line_key(l) not in header]
+    return not own_text and _ink(page) < 0.01
+
+
 def code_name(code):
     name = re.sub(r'[\\/:*?"<>|]', "_", code)
     return name[:MAX_NAME].rstrip("_ .")
@@ -214,17 +244,20 @@ def build_name(pattern, base, page, digits):
 
 def convert_pdf(pdf_path, out_root=None, dpi=200, quality=90, progress=None,
                 fmt="JPG", pages="", pattern=DEFAULT_PATTERN,
-                by_code=False, code_pattern=DEFAULT_CODE_PATTERN, code_label=DEFAULT_CODE_LABEL):
+                by_code=False, code_pattern=DEFAULT_CODE_PATTERN, code_label=DEFAULT_CODE_LABEL,
+                skip_blank=True):
     """Convert pages of pdf_path to images. Returns (output_folder, image_count, report).
 
     by_code=True names each image after the item code on its page;
-    pages with no code keep the normal file name pattern."""
+    pages with no code keep the normal file name pattern.
+    skip_blank=True saves no image for blank pages (e.g. a page with only the header)."""
     ext = FORMATS[fmt]
     base = os.path.splitext(os.path.basename(pdf_path))[0]
     parent = out_root or os.path.dirname(os.path.abspath(pdf_path))
     out_dir = os.path.join(parent, f"{base}_{fmt.upper()}")
     rx = compile_code_pattern(code_pattern) if by_code else None
-    report = {"coded": 0, "ocr": 0, "no_code": []}
+    saved = 0
+    report = {"coded": 0, "ocr": 0, "no_code": [], "blank": []}
     used = set()
 
     zoom = dpi / 72.0
@@ -234,9 +267,15 @@ def convert_pdf(pdf_path, out_root=None, dpi=200, quality=90, progress=None,
         if doc.needs_pass:
             raise ValueError("This PDF is password-protected.")
         selected = parse_pages(pages, doc.page_count)
+        header = header_lines(doc) if skip_blank else frozenset()
         digits = max(3, len(str(doc.page_count)))
         os.makedirs(out_dir, exist_ok=True)
         for i, number in enumerate(selected, start=1):
+            if skip_blank and is_blank(doc[number - 1], rx, header):
+                report["blank"].append(number)
+                if progress:
+                    progress(i, len(selected))
+                continue
             pix = doc[number - 1].get_pixmap(matrix=matrix, alpha=False)
             img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
             name = build_name(pattern, base, number, digits)
@@ -261,9 +300,10 @@ def convert_pdf(pdf_path, out_root=None, dpi=200, quality=90, progress=None,
                 img.save(out_file, "TIFF", compression="tiff_lzw", dpi=(dpi, dpi))
             else:
                 img.save(out_file, "PNG", dpi=(dpi, dpi))
+            saved += 1
             if progress:
                 progress(i, len(selected))
-    return out_dir, len(selected), report
+    return out_dir, saved, report
 
 
 # ----------------------------------------------------------------------
@@ -331,11 +371,12 @@ class App:
         self.by_code = tk.BooleanVar(value=bool(s.get("by_code", False)))
         self.code_pattern = tk.StringVar(value=str(s.get("code_pattern") or DEFAULT_CODE_PATTERN))
         self.code_label = tk.StringVar(value=str(s.get("code_label") or DEFAULT_CODE_LABEL))
+        self.skip_blank = tk.BooleanVar(value=bool(s.get("skip_blank", True)))
         root.protocol("WM_DELETE_WINDOW", self.on_close)
 
         root.title("PDF to JPG Converter")
-        root.geometry("640x800")
-        root.minsize(600, 780)
+        root.geometry("640x830")
+        root.minsize(600, 810)
         root.configure(bg=BG)
 
         style = ttk.Style()
@@ -436,6 +477,9 @@ class App:
         btns.grid(row=10, column=1, columnspan=2, sticky="w", padx=(6, 0), pady=(4, 0))
         ttk.Button(btns, text="Change...", command=self.choose_out).pack(side="left")
         ttk.Button(btns, text="Reset", command=self.reset_out).pack(side="left", padx=6)
+        ttk.Checkbutton(opts, text="Skip blank pages (nothing but the header)",
+                        variable=self.skip_blank).grid(
+            row=11, column=1, columnspan=2, sticky="w", padx=(6, 0), pady=(8, 0))
         opts.columnconfigure(1, weight=1)
 
         # Progress
@@ -562,7 +606,7 @@ class App:
                 "format": self.fmt.get(), "pattern": self.pattern.get(),
                 "output_folder": self.custom_out.get(),
                 "by_code": bool(self.by_code.get()), "code_pattern": self.code_pattern.get(),
-                "code_label": self.code_label.get()}
+                "code_label": self.code_label.get(), "skip_blank": bool(self.skip_blank.get())}
 
     def on_close(self):
         save_settings(self.current_settings())
@@ -596,7 +640,7 @@ class App:
                    pages=self.pages.get(), pattern=self.pattern.get(),
                    out_root=self.custom_out.get() or None,
                    by_code=bool(self.by_code.get()), code_pattern=self.code_pattern.get(),
-                   code_label=self.code_label.get())
+                   code_label=self.code_label.get(), skip_blank=bool(self.skip_blank.get()))
         threading.Thread(target=self.worker, args=(files, job), daemon=True).start()
 
     def worker(self, files, job):
@@ -611,15 +655,20 @@ class App:
                 self.last_output = out_dir
                 pages += n
                 done += 1
+                parts = []
                 if job["by_code"]:
-                    line = f"{name}: {rep['coded']} of {n} page(s) named by item code"
+                    line = f"{rep['coded']} of {n} image(s) named by item code"
                     if rep["ocr"]:
                         line += f" ({rep['ocr']} read from scanned pages)"
                     if rep["no_code"]:
                         line += "; no code on page " + ", ".join(map(str, rep["no_code"][:20]))
                         if len(rep["no_code"]) > 20:
                             line += ", ..."
-                    notes.append(line)
+                    parts.append(line)
+                if rep["blank"]:
+                    parts.append(f"{len(rep['blank'])} blank page(s) skipped")
+                if parts:
+                    notes.append(f"{name}: " + "; ".join(parts))
             except Exception as e:
                 errors.append(f"{name}: {e}")
         self.root.after(0, self.finish, done, pages, errors, notes)

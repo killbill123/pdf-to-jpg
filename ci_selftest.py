@@ -21,3 +21,17 @@ page.insert_image(page.rect, stream=png)          # an image-only page, like a s
 code, used_ocr = p.page_code(scan[0], p.compile_code_pattern(""))
 assert used_ocr and code == "KEY-0000123A", (code, used_ocr)
 print("OCR ok:", code)
+
+rep = pymupdf.open()
+for n, item in enumerate(["Itemcode: BRT-0000007A", None, "Itemcode: BRT-0000009A", None], start=1):
+    pg = rep.new_page()
+    pg.insert_text((200, 40), "CEBU RICORDI, INC.", fontsize=12)
+    pg.insert_text((400, 60), f"Page {n} of 4", fontsize=10)
+    if item:
+        pg.insert_text((40, 100), item, fontsize=12)
+        pg.insert_text((40, 130), "FIGURINE CAT FAT LARGE", fontsize=12)
+hdr = p.header_lines(rep)
+rx = p.compile_code_pattern("")
+assert [p.is_blank(pg, rx, hdr) for pg in rep] == [False, True, False, True], "blank page check failed"
+assert not p.is_blank(scan[0], rx, hdr), "scanned item page must not be blank"
+print("Blank page check ok")
