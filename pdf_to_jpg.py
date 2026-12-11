@@ -12,6 +12,7 @@ import sys
 import json
 import tempfile
 import threading
+import time
 import subprocess
 import urllib.request
 import tkinter as tk
@@ -60,9 +61,11 @@ def fetch_latest_release(repo=None):
                  "Accept": "application/vnd.github+json"})
     with urllib.request.urlopen(req, timeout=10) as r:
         data = json.load(r)
-    url = next((a["browser_download_url"] for a in data.get("assets", [])
-                if a["name"].lower().endswith(".exe")), None)
-    return data.get("tag_name", "").lstrip("vV"), url
+    asset = next((a for a in data.get("assets", [])
+                  if a["name"].lower().endswith(".exe")), None)
+    if not asset:
+        return data.get("tag_name", "").lstrip("vV"), None, 0
+    return data.get("tag_name", "").lstrip("vV"), asset["browser_download_url"], int(asset.get("size") or 0)
 
 
 def download_file(url, dest, progress=None):
@@ -354,6 +357,10 @@ class App:
     def __init__(self, root):
         self.root = root
         self.busy = False
+        self.update_state = None        # None, "downloading" or "ready"
+        self.update_version = None
+        self.update_file = None
+        self.offer_after_job = False
         self.last_output = None
         s = load_settings()
         out = s.get("output_folder", "")
@@ -375,8 +382,8 @@ class App:
         root.protocol("WM_DELETE_WINDOW", self.on_close)
 
         root.title("PDF to JPG Converter")
-        root.geometry("640x830")
-        root.minsize(600, 810)
+        root.geometry("640x880")
+        root.minsize(600, 860)
         root.configure(bg=BG)
 
         style = ttk.Style()
@@ -499,57 +506,130 @@ class App:
                                    command=self.open_last, state="disabled")
         self.open_btn.pack(side="right")
 
+        # update download status - shown only while an update downloads or waits
+        self.upd_frame = ttk.Frame(main)
+        self.upd_lbl = ttk.Label(self.upd_frame, text="", foreground="#555")
+        self.upd_lbl.pack(anchor="w")
+        self.upd_bar = ttk.Progressbar(self.upd_frame, mode="determinate")
+        self.upd_bar.pack(fill="x", pady=(2, 0))
+
         if GITHUB_REPO:
             root.after(1500, self.check_updates)   # silent check on startup
 
     # ---------- auto-update ----------
     def check_updates(self, manual=False):
+        if self.update_state == "downloading":
+            if manual:
+                messagebox.showinfo("Update", "The update is already downloading.")
+            return
+        if self.update_state == "ready":
+            if manual:
+                self.offer_install()
+            return
+
         def work():
             try:
-                latest, url = fetch_latest_release()
-                self.root.after(0, self.on_update_info, latest, url, manual)
+                info = fetch_latest_release()
+                self.root.after(0, self.on_update_info, info, manual)
             except Exception as e:
                 if manual:
                     self.root.after(0, messagebox.showerror, "Update check failed",
                                     f"Could not check for updates.\n\n{e}")
         threading.Thread(target=work, daemon=True).start()
 
-    def on_update_info(self, latest, url, manual):
+    def on_update_info(self, info, manual):
+        latest, url, size = info
         if not (url and is_newer(latest, VERSION)):
             if manual:
                 messagebox.showinfo("Up to date",
                                     f"You have the latest version ({VERSION}).")
             return
-        if self.busy:
-            return  # don't interrupt a conversion; we'll ask next time
+        self.update_version = latest
+        self.update_file = os.path.join(tempfile.gettempdir(), f"PDF-to-JPG-Setup-{latest}.exe")
+        if size and os.path.isfile(self.update_file) and os.path.getsize(self.update_file) == size:
+            self.update_state = "ready"           # downloaded earlier, not installed yet
+            self.offer_install()
+            return
+        mb = f" ({size / 1048576:.0f} MB)" if size else ""
         if not messagebox.askyesno(
                 "Update available",
                 f"Version {latest} is available (you have {VERSION}).\n\n"
-                "Download and install it now? The app will restart."):
+                f"Download it now{mb}? It downloads in the background, "
+                "so you can keep converting."):
             return
-        self.busy = True
-        self.status.config(text="Downloading update…")
-        dest = os.path.join(tempfile.gettempdir(), f"PDF-to-JPG-Setup-{latest}.exe")
+        self.start_download(url, size)
+
+    def start_download(self, url, size):
+        self.update_state = "downloading"
+        self.upd_frame.pack(fill="x", pady=(10, 0))
+        self.upd_bar.config(maximum=max(size, 1), value=0)
+        self.upd_lbl.config(text=f"Downloading update {self.update_version}...")
+        part = self.update_file + ".part"
+        started = time.monotonic()
+        last = [0.0]
 
         def prog(got, total):
-            if total:
-                self.root.after(0, lambda: self.bar.config(maximum=total, value=got))
+            now = time.monotonic()
+            if now - last[0] < 0.25 and got < (total or size):
+                return                              # refresh the text 4 times a second
+            last[0] = now
+            self.root.after(0, self.show_download, got, total or size, now - started)
 
         def work():
             try:
-                download_file(url, dest, prog)
-                self.root.after(0, self.run_installer, dest)
+                download_file(url, part, prog)
+                if size and os.path.getsize(part) != size:
+                    raise IOError("The download was incomplete. Please try again.")
+                os.replace(part, self.update_file)
+                self.root.after(0, self.download_done)
             except Exception as e:
                 self.root.after(0, self.update_failed, e)
         threading.Thread(target=work, daemon=True).start()
 
+    def show_download(self, got, total, elapsed):
+        mb = 1048576
+        text = f"Downloading update {self.update_version}: {got / mb:.1f}"
+        if total:
+            self.upd_bar.config(maximum=total, value=got)
+            text += f" of {total / mb:.1f} MB"
+        else:
+            text += " MB"
+        speed = got / elapsed if elapsed > 0 else 0
+        if speed:
+            text += f"  ·  {speed / mb:.1f} MB/s"
+            if total and got < total:
+                left = int((total - got) / speed)
+                text += f"  ·  {left // 60} min {left % 60} s left" if left >= 60 else f"  ·  {left} s left"
+        self.upd_lbl.config(text=text)
+
+    def download_done(self):
+        self.update_state = "ready"
+        self.upd_bar.config(value=self.upd_bar.cget("maximum"))
+        self.upd_lbl.config(text=f"Update {self.update_version} downloaded and ready to install.")
+        if self.busy:
+            self.offer_after_job = True             # ask when the conversion is finished
+            return
+        self.offer_install()
+
+    def offer_install(self):
+        if messagebox.askyesno(
+                "Update ready",
+                f"Version {self.update_version} is downloaded.\n\n"
+                "Install it now? The app closes and reopens in a few seconds."):
+            self.run_installer(self.update_file)
+        else:
+            self.upd_frame.pack(fill="x", pady=(10, 0))
+            self.upd_lbl.config(text=f"Update {self.update_version} is ready. "
+                                     "Click 'Check for updates' to install it.")
+
     def update_failed(self, err):
-        self.busy = False
-        self.status.config(text="Update failed.")
+        self.update_state = None
+        self.upd_lbl.config(text="Update download failed. Click 'Check for updates' to try again.")
         messagebox.showerror("Update failed", f"Could not download the update.\n\n{err}")
 
     def run_installer(self, path):
         # The installer updates the files silently and relaunches the app.
+        save_settings(self.current_settings())
         subprocess.Popen([path, "/SILENT", "/NORESTART"])
         self.root.destroy()
 
@@ -696,6 +776,9 @@ class App:
             if messagebox.askyesno("Finished",
                                    f"{pages} image(s) created.{extra}\n\nOpen the output folder?"):
                 self.open_last()
+        if self.offer_after_job and self.update_state == "ready":
+            self.offer_after_job = False
+            self.offer_install()
 
 
 def main():
